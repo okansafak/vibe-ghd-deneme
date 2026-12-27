@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>İzmir İlçe, Okul ve Hastane Haritası</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #222; }
+    #harita { width: 100%; height: 100%; background: #eef1f4; }
+
+    .lejant {
+      position: absolute; left: 12px; bottom: 24px; z-index: 1000;
+      background: #fff; padding: 8px 12px; border-radius: 6px;
+      box-shadow: 0 1px 5px rgba(0, 0, 0, .3);
+      font-size: 12.5px; line-height: 1.8;
+    }
+    .lejant .satir { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .lejant .isaret { display: inline-block; flex: none; }
+    .lejant .alan { width: 14px; height: 10px; background: rgba(229, 231, 235, .6); border: 1.5px solid #6b7280; }
+    .lejant .okul { width: 7px; height: 7px; border-radius: 50%; background: #1e88e5; border: 1px solid #1565c0; margin: 0 3.5px; }
+    .lejant .hastane { width: 10px; height: 10px; border-radius: 50%; background: #e53935; border: 1px solid #7f1d1d; margin: 0 2px; }
+    .lejant .cevre { width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed #c62828; background: rgba(229, 57, 53, .08); margin: 0 0.5px; }
+
+    .durum {
+      position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1100;
+      background: #fff; padding: 8px 14px; border-radius: 6px;
+      box-shadow: 0 1px 5px rgba(0, 0, 0, .3);
+      font-size: 13px; max-width: min(540px, calc(100% - 100px));
+    }
+    .durum.hata { background: #fdecea; color: #8a1c1c; border: 1px solid #f5c2c0; }
+
+    .balon-ad { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+    .balon-sayi { font-size: 14px; margin-bottom: 6px; }
+    .balon-sayi strong { font-size: 16px; color: #b71c1c; }
+    .balon-liste { margin: 0; padding-left: 18px; font-size: 13px; }
+    .balon-liste li { margin-bottom: 2px; }
+    .balon-mesafe { color: #555; white-space: nowrap; }
+    .balon-bos { font-size: 13px; color: #555; }
+  </style>
+</head>
+<body>
+  <div id="harita"></div>
+
+  <div id="lejant" class="lejant" hidden>
+    <div class="satir"><span class="isaret alan"></span> İlçe</div>
+    <div class="satir"><span class="isaret okul"></span> Okul</div>
+    <div class="satir"><span class="isaret hastane"></span> Hastane</div>
+    <div class="satir"><span class="isaret cevre"></span> 2 km çevre</div>
+  </div>
+
+  <div id="durum" class="durum">Veriler yükleniyor…</div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/@turf/turf@7.2.0/turf.min.js"></script>
+  <script>
+  (function () {
+    'use strict';
+
+    var YARICAP_KM = 2;
+
+    var OKUL_STILI = { radius: 3, color: '#1565c0', weight: 1, opacity: 0.95, fillColor: '#1e88e5', fillOpacity: 0.95 };
+    var OKUL_VURGULU_STILI = { radius: 5, color: '#ffffff', weight: 1.5, opacity: 1, fillColor: '#0d47a1', fillOpacity: 1 };
+    var OKUL_SOLUK_STILI = { radius: 3, color: '#1565c0', weight: 1, opacity: 0.2, fillColor: '#1e88e5', fillOpacity: 0.2 };
+    var HASTANE_STILI = { radius: 6, color: '#7f1d1d', weight: 1.5, opacity: 1, fillColor: '#e53935', fillOpacity: 1 };
+    var HASTANE_SECILI_STILI = { radius: 8, color: '#7f1d1d', weight: 2, opacity: 1, fillColor: '#e53935', fillOpacity: 1 };
+    var ILCE_STILI = { color: '#6b7280', weight: 1, opacity: 0.9, fillColor: '#e5e7eb', fillOpacity: 0.25 };
+    var ILCE_UZERI_STILI = { color: '#4b5563', weight: 2, opacity: 1, fillColor: '#d1d5db', fillOpacity: 0.4 };
+
+    var harita = L.map('harita', { preferCanvas: true, zoomControl: true }).setView([38.42, 27.14], 9);
+    harita.createPane('alan');
+    harita.getPane('alan').style.zIndex = 390;
+
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> katkıcıları'
+    }).addTo(harita);
+
+    var okullar = [];
+    var seciliHastane = null;
+    var bilgiBalonu = null;
+    var cevreDaire = null;
+    var vurguAcik = false;
+
+    function kacis(metin) {
+      return String(metin).replace(/[&<>"']/g, function (karakter) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[karakter];
+      });
+    }
+
+    function jsonOku(yol) {
+      return fetch(yol).then(function (yanit) {
+        if (!yanit.ok) throw new Error(yol + ' yüklenemedi (HTTP ' + yanit.status + ')');
+        return yanit.json();
+      });
+    }
+
+    function durumGizle() {
+      var kutu = document.getElementById('durum');
+      if (kutu) kutu.remove();
+    }
+
+    function hataGoster(mesaj) {
+      var kutu = document.getElementById('durum');
+      if (!kutu) return;
+      kutu.className = 'durum hata';
+      kutu.textContent = mesaj;
+      kutu.hidden = false;
+    }
+
+    function vurguyuTemizle() {
+      if (cevreDaire) {
+        harita.removeLayer(cevreDaire);
+        cevreDaire = null;
+      }
+      if (seciliHastane) {
+        seciliHastane.katman.setStyle(HASTANE_STILI);
+        seciliHastane.katman.setRadius(HASTANE_STILI.radius);
+        seciliHastane = null;
+      }
+      if (vurguAcik) {
+        okullar.forEach(function (okul) {
+          okul.katman.setStyle(OKUL_STILI);
+          okul.katman.setRadius(OKUL_STILI.radius);
+        });
+        vurguAcik = false;
+      }
+    }
+
+    function kmYaz(km) {
+      return km.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function balonIcerigi(hastane, yakinlar) {
+      var html = '<div class="balon">';
+      html += '<div class="balon-ad">' + kacis(hastane.ad || 'Adı girilmemiş hastane') + '</div>';
+      html += '<div class="balon-sayi">2 km içindeki okul sayısı: <strong>' + yakinlar.length + '</strong></div>';
+      if (yakinlar.length > 0) {
+        html += '<ol class="balon-liste">';
+        yakinlar.forEach(function (okul) {
+          html += '<li>' + kacis(okul.ad || 'Adı girilmemiş okul') +
+                  ' <span class="balon-mesafe">(' + kmYaz(okul.km) + ' km)</span></li>';
+        });
+        html += '</ol>';
+      } else {
+        html += '<div class="balon-bos">Bu hastanenin 2 km çevresinde okul bulunmuyor.</div>';
+      }
+      html += '</div>';
+      return html;
+    }
+
+    function hastaneSec(hastane) {
+      vurguyuTemizle();
+
+      seciliHastane = hastane;
+      hastane.katman.setStyle(HASTANE_SECILI_STILI);
+      hastane.katman.setRadius(HASTANE_SECILI_STILI.radius);
+
+      // 2 km içindeki okullar: hastane ile her okul arasındaki kuş uçuşu mesafe (Turf, haversine)
+      var merkez = turf.point([hastane.lon, hastane.lat]);
+      var yakinlar = [];
+
+      okullar.forEach(function (okul) {
+        var km = turf.distance(merkez, okul.nokta, { units: 'kilometers' });
+        if (km <= YARICAP_KM) {
+          yakinlar.push({ ad: okul.ad, km: km });
+          okul.katman.setStyle(OKUL_VURGULU_STILI);
+          okul.katman.setRadius(OKUL_VURGULU_STILI.radius);
+        } else {
+          okul.katman.setStyle(OKUL_SOLUK_STILI);
+        }
+      });
+      vurguAcik = true;
+
+      yakinlar.sort(function (a, b) { return a.km - b.km; });
+
+      cevreDaire = L.circle([hastane.lat, hastane.lon], {
+        pane: 'alan',
+        radius: YARICAP_KM * 1000,
+        color: '#c62828',
+        weight: 2,
+        opacity: 0.9,
+        dashArray: '6 5',
+        fillColor: '#e53935',
+        fillOpacity: 0.08,
+        interactive: false
+      }).addTo(harita);
+
+      var balon = L.popup({
+        maxWidth: 340,
+        minWidth: 240,
+        maxHeight: 300,
+        autoPan: true,
+        autoPanPadding: [24, 24]
+      }).setLatLng([hastane.lat, hastane.lon]).setContent(balonIcerigi(hastane, yakinlar));
+
+      bilgiBalonu = balon;
+      balon.openOn(harita);
+    }
+
+    harita.on('popupclose', function (olay) {
+      if (olay.popup === bilgiBalonu) {
+        bilgiBalonu = null;
+        vurguyuTemizle();
+      }
+    });
+
+    Promise.all([
+      jsonOku('./veri/ilce.geojson'),
+      jsonOku('./veri/okul.geojson'),
+      jsonOku('./veri/hastane.geojson')
+    ]).then(function (veriler) {
+      var ilceVerisi = veriler[0];
+      var okulVerisi = veriler[1];
+      var hastaneVerisi = veriler[2];
+
+      var ilceKatmani = L.geoJSON(ilceVerisi, {
+        style: function () { return ILCE_STILI; },
+        onEachFeature: function (ozellik, katman) {
+          var ad = ozellik.properties && ozellik.properties.ad;
+          if (ad) katman.bindTooltip(kacis(ad), { sticky: true, opacity: 0.9 });
+          katman.on('mouseover', function () { katman.setStyle(ILCE_UZERI_STILI); });
+          katman.on('mouseout', function () { katman.setStyle(ILCE_STILI); });
+        }
+      }).addTo(harita);
+
+      L.geoJSON(okulVerisi, {
+        pointToLayer: function (ozellik, latlng) {
+          var katman = L.circleMarker(latlng, OKUL_STILI);
+          okullar.push({
+            katman: katman,
+            ad: ozellik.properties ? ozellik.properties.name : null,
+            nokta: turf.point([latlng.lng, latlng.lat])
+          });
+          return katman;
+        }
+      }).addTo(harita);
+
+      L.geoJSON(hastaneVerisi, {
+        pointToLayer: function (ozellik, latlng) {
+          var katman = L.circleMarker(latlng, HASTANE_STILI);
+          var hastane = {
+            katman: katman,
+            ad: ozellik.properties ? ozellik.properties.name : null,
+            lon: latlng.lng,
+            lat: latlng.lat
+          };
+          katman.on('click', function () { hastaneSec(hastane); });
+          return katman;
+        }
+      }).addTo(harita);
+
+      var sinirlar = ilceKatmani.getBounds();
+      if (sinirlar.isValid()) harita.fitBounds(sinirlar, { padding: [10, 10] });
+
+      durumGizle();
+      document.getElementById('lejant').hidden = false;
+    }).catch(function (hata) {
+      console.error(hata);
+      hataGoster('Veriler yüklenemedi (' + hata.message + '). Sayfayı bir yerel sunucu ya da GitHub Pages üzerinden açın.');
+    });
+  })();
+  </script>
+</body>
+</html>
